@@ -2,6 +2,8 @@
 
 Minimal binaural beats synthesizer and layered ambient soundscape Progressive Web App built in **Dart / Flutter** and hosted on GitHub Pages.
 
+**Live App:** https://kliscers.github.io/ambient_app/
+
 ## Features
 
 - **Real-Time Binaural Beats:** Pure stereo sine-wave synthesis (`f_L = f_c - f_b/2`, `f_R = f_c + f_b/2`) using the Web Audio API with strict L/R isolation (`ChannelMergerNode`) and smooth click-free transitions.
@@ -28,4 +30,4 @@ Run all CI checks locally before pushing:
 
 ## GitHub Pages Deployment
 
-Pushes to `main` automatically build and deploy the PWA to GitHub Pages via `.github/workflows/deploy.yml` (ensure GitHub Pages is configured to use **GitHub Actions** as its source in repository settings).
+Pushes to `main` automatically build and deploy the PWA to https://kliscers.github.io/ambient_app/ via `.github/workflows/deploy.yml` (ensure GitHub Pages is configured to use **GitHub Actions** as its source in repository settings).
