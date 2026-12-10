@@ -15,11 +15,17 @@ void main() {
 }
 
 class AmbientApp extends StatefulWidget {
-  const AmbientApp({super.key, this.audioEngine, this.presetRepository});
+  const AmbientApp({
+    super.key,
+    this.audioEngine,
+    this.presetRepository,
+    this.autoFocusTimeout = MixerController.defaultAutoFocusTimeout,
+  });
 
   /// Optional injection hooks for deterministic widget testing.
   final AudioEngine? audioEngine;
   final PresetRepository? presetRepository;
+  final Duration? autoFocusTimeout;
 
   @override
   State<AmbientApp> createState() => _AmbientAppState();
@@ -34,6 +40,7 @@ class _AmbientAppState extends State<AmbientApp> {
     _controller = MixerController(
       engine: widget.audioEngine ?? createPlatformAudioEngine(),
       presetRepository: widget.presetRepository ?? PresetRepository(),
+      autoFocusTimeout: widget.autoFocusTimeout,
     );
     unawaited(_controller.initialize());
   }

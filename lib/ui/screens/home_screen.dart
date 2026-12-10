@@ -57,113 +57,119 @@ class _ConfiguringView extends StatelessWidget {
     final state = controller.state;
     final accent = accentColorForState(state);
 
-    return SafeArea(
-      child: Column(
-        children: [
-          // Top header bar.
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 14, 14, 8),
-            child: Row(
-              children: [
-                Container(
-                  width: 10,
-                  height: 10,
-                  decoration: BoxDecoration(
-                    color: accent,
-                    shape: BoxShape.circle,
-                    boxShadow: [
-                      BoxShadow(
-                        color: accent.withValues(alpha: 0.55),
-                        blurRadius: 10,
-                      ),
-                    ],
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => controller.recordUserInteraction(),
+      onPointerMove: (_) => controller.recordUserInteraction(),
+      onPointerSignal: (_) => controller.recordUserInteraction(),
+      child: SafeArea(
+        child: Column(
+          children: [
+            // Top header bar.
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 14, 14, 8),
+              child: Row(
+                children: [
+                  Container(
+                    width: 10,
+                    height: 10,
+                    decoration: BoxDecoration(
+                      color: accent,
+                      shape: BoxShape.circle,
+                      boxShadow: [
+                        BoxShadow(
+                          color: accent.withValues(alpha: 0.55),
+                          blurRadius: 10,
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                const SizedBox(width: 10),
-                Text(
-                  'Ambient App',
-                  style: Theme.of(context).textTheme.titleLarge,
-                ),
-                const Spacer(),
-                if (state.isPlaying || state.isPaused)
-                  TextButton.icon(
-                    onPressed: () => controller.setMinimalView(true),
-                    icon: const Icon(Icons.visibility_outlined, size: 17),
-                    label: const Text('Focus View'),
-                    style: TextButton.styleFrom(foregroundColor: accent),
+                  const SizedBox(width: 10),
+                  Text(
+                    'Ambient App',
+                    style: Theme.of(context).textTheme.titleLarge,
                   ),
-                IconButton(
-                  tooltip: 'Brainwave Guide & Licenses',
-                  onPressed: () => showAppInfoSheet(context),
-                  icon: const Icon(
-                    Icons.info_outline_rounded,
-                    color: AppColors.textSecondary,
+                  const Spacer(),
+                  if (state.isPlaying || state.isPaused)
+                    TextButton.icon(
+                      onPressed: () => controller.setMinimalView(true),
+                      icon: const Icon(Icons.visibility_outlined, size: 17),
+                      label: const Text('Focus View'),
+                      style: TextButton.styleFrom(foregroundColor: accent),
+                    ),
+                  IconButton(
+                    tooltip: 'Brainwave Guide & Licenses',
+                    onPressed: () => showAppInfoSheet(context),
+                    icon: const Icon(
+                      Icons.info_outline_rounded,
+                      color: AppColors.textSecondary,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
 
-          // Responsive body: single column on phone, two-column on Chromebook/desktop.
-          Expanded(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final isWide =
-                    constraints.maxWidth >= HomeScreen._wideBreakpoint;
-                if (isWide) {
-                  return Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 1120),
-                      child: SingleChildScrollView(
-                        padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(
-                              flex: 5,
-                              child: Column(
-                                children: [
-                                  BinauralCard(controller: controller),
-                                  const SizedBox(height: 16),
-                                  SleepTimerBar(controller: controller),
-                                  const SizedBox(height: 16),
-                                  PresetsCard(controller: controller),
-                                ],
+            // Responsive body: single column on phone, two-column on Chromebook/desktop.
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final isWide =
+                      constraints.maxWidth >= HomeScreen._wideBreakpoint;
+                  if (isWide) {
+                    return Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 1120),
+                        child: SingleChildScrollView(
+                          padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(
+                                flex: 5,
+                                child: Column(
+                                  children: [
+                                    BinauralCard(controller: controller),
+                                    const SizedBox(height: 16),
+                                    SleepTimerBar(controller: controller),
+                                    const SizedBox(height: 16),
+                                    PresetsCard(controller: controller),
+                                  ],
+                                ),
                               ),
-                            ),
-                            const SizedBox(width: 16),
-                            Expanded(
-                              flex: 5,
-                              child: AmbientMixerCard(controller: controller),
-                            ),
-                          ],
+                              const SizedBox(width: 16),
+                              Expanded(
+                                flex: 5,
+                                child: AmbientMixerCard(controller: controller),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
+                    );
+                  }
+
+                  return SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                    child: Column(
+                      children: [
+                        PresetsCard(controller: controller),
+                        const SizedBox(height: 14),
+                        BinauralCard(controller: controller),
+                        const SizedBox(height: 14),
+                        AmbientMixerCard(controller: controller),
+                        const SizedBox(height: 14),
+                        SleepTimerBar(controller: controller),
+                      ],
                     ),
                   );
-                }
-
-                return SingleChildScrollView(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-                  child: Column(
-                    children: [
-                      PresetsCard(controller: controller),
-                      const SizedBox(height: 14),
-                      BinauralCard(controller: controller),
-                      const SizedBox(height: 14),
-                      AmbientMixerCard(controller: controller),
-                      const SizedBox(height: 14),
-                      SleepTimerBar(controller: controller),
-                    ],
-                  ),
-                );
-              },
+                },
+              ),
             ),
-          ),
 
-          // Pinned bottom playback bar for immediate start/pause & master volume.
-          _BottomPlaybackBar(controller: controller),
-        ],
+            // Pinned bottom playback bar for immediate start/pause & master volume.
+            _BottomPlaybackBar(controller: controller),
+          ],
+        ),
       ),
     );
   }

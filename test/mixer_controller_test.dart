@@ -206,4 +206,41 @@ void main() {
 
     controller.dispose();
   });
+
+  test('automatically switches to focus view after inactivity while playing and resets on interaction', () async {
+    final engine = FakeAudioEngine();
+    final controller = MixerController(
+      engine: engine,
+      presetRepository: PresetRepository(),
+      autoFocusTimeout: const Duration(milliseconds: 120),
+    );
+    await controller.initialize();
+
+    // Stopped: should NOT auto-switch to Focus View.
+    await Future<void>.delayed(const Duration(milliseconds: 160));
+    expect(controller.state.isMinimalView, isFalse);
+
+    // Start playing, then open Configuring view.
+    await controller.play();
+    controller.setMinimalView(false);
+    expect(controller.state.isMinimalView, isFalse);
+
+    // Interaction at 70ms resets the 120ms inactivity timer.
+    await Future<void>.delayed(const Duration(milliseconds: 70));
+    controller.recordUserInteraction();
+    await Future<void>.delayed(const Duration(milliseconds: 70));
+    expect(controller.state.isMinimalView, isFalse);
+
+    // Full 120ms without interaction triggers automatic Focus View.
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(controller.state.isMinimalView, isTrue);
+
+    // Pausing in Configuring view must NOT auto-switch to Focus View.
+    controller.setMinimalView(false);
+    await controller.pause();
+    await Future<void>.delayed(const Duration(milliseconds: 160));
+    expect(controller.state.isMinimalView, isFalse);
+
+    controller.dispose();
+  });
 }
