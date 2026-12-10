@@ -3,10 +3,12 @@
 /// Features:
 /// - Strict stereo channel isolation for binaural beats via `ChannelMergerNode(2)`
 /// - Click-free exponential/target ramps on all frequency and volume changes
-/// - Multi-layer ambient engine supporting drop-in recorded loops (`assets/audio/*.m4a`)
-///   with built-in organic procedural soundscapes for all 8 starter layers
+/// - Synchronous procedural soundscapes for all 8 starter layers (with optional
+///   drop-in recorded loops discovered via Flutter's AssetManifest, zero 404 fetches)
+/// - Explicit `loopStart`/`loopEnd` + `onended` watchdog + `AudioContext` recovery
+///   so ambient loops never silently stop during long sessions
 /// - Reliable headphone Play/Pause button & OS media control support via the
-///   Web Media Session API paired with a looping 6-second silent `<audio>` anchor
+///   Web Media Session API paired with a DOM-attached 6-second silent `<audio>` anchor
 library;
 
 import 'dart:async';
@@ -14,6 +16,8 @@ import 'dart:js_interop';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/services.dart' show AssetManifest, rootBundle;
 import 'package:web/web.dart' as web;
 
 import '../domain/ambient_track.dart';
@@ -28,23 +32,33 @@ AudioEngine createPlatformAudioEngine() => WebAudioEngine();
 class WebAudioEngine implements AudioEngine {
   static const double _paramTimeConstant = 0.018;
   static const double _minGain = 0.0001;
+  static const Duration _resumeTimeout = Duration(milliseconds: 250);
 
   web.AudioContext? _ctx;
   web.GainNode? _masterGain;
   web.GainNode? _binauralGain;
   web.GainNode? _ambientBusGain;
   web.ChannelMergerNode? _binauralMerger;
+  JSFunction? _ctxStateChangeListener;
 
   web.OscillatorNode? _leftOsc;
   web.OscillatorNode? _rightOsc;
 
   final Map<String, _AmbientLayerHandle> _activeLayers = {};
+  final Set<String> _startingLayers = {};
   final Map<String, web.AudioBuffer> _noiseBuffers = {};
   final Map<String, web.AudioBuffer?> _decodedAssetCache = {};
+  Set<String>? _bundledAssetKeys;
 
+  BinauralParams _lastBinaural = const BinauralParams();
   Map<String, double> _lastAmbientVolumes = const {};
   double _lastMasterVolume = 0.75;
   bool _isRunning = false;
+
+  /// Monotonically incremented on every start/pause/stop/dispose transition to
+  /// prevent delayed fade-out teardowns or stale async loads from interfering
+  /// with a newer playback session.
+  int _sessionToken = 0;
 
   // Headphone Play/Pause & OS Media Session bridge.
   web.HTMLAudioElement? _mediaAnchor;
@@ -58,11 +72,22 @@ class WebAudioEngine implements AudioEngine {
   JSFunction? _jsStopHandler;
   JSFunction? _anchorPlayListener;
   JSFunction? _anchorPauseListener;
+  JSFunction? _anchorEndedListener;
+
+  /// Exposes currently active ambient track IDs for Chrome integration tests.
+  @visibleForTesting
+  Set<String> get activeLayerIds =>
+      Set<String>.unmodifiable(_activeLayers.keys);
+
+  /// Exposes internal running state for Chrome integration tests.
+  @visibleForTesting
+  bool get isRunning => _isRunning;
 
   @override
   Future<void> initialize() async {
     _ensureMediaAnchor();
     _bindMediaSessionHandlers();
+    unawaited(_loadBundledAssetManifest());
   }
 
   @override
@@ -84,12 +109,12 @@ class WebAudioEngine implements AudioEngine {
     required double masterVolume,
     required MediaMetadataInfo mediaMetadata,
   }) async {
+    _lastBinaural = binaural;
     _lastAmbientVolumes = Map<String, double>.from(ambientVolumes);
     _lastMasterVolume = masterVolume.clamp(0.0, 1.0);
 
     final ctx = _ensureAudioContext();
-    await _resumeContext(ctx);
-    await _startMediaAnchor(mediaMetadata);
+    await _resumeContextBounded(ctx);
 
     if (_isRunning) {
       updateBinaural(binaural);
@@ -97,8 +122,14 @@ class WebAudioEngine implements AudioEngine {
         updateAmbientVolume(track.id, _lastAmbientVolumes[track.id] ?? 0.0);
       }
       updateMasterVolume(_lastMasterVolume);
+      _setMediaMetadata(mediaMetadata);
       return;
     }
+
+    // Mark running and advance the session token BEFORE starting any ambient
+    // layers so synchronous and async layer builders recognize this active session.
+    final token = ++_sessionToken;
+    _isRunning = true;
 
     final now = ctx.currentTime;
     final master = _masterGain!;
@@ -110,8 +141,11 @@ class WebAudioEngine implements AudioEngine {
     );
 
     _startBinauralNodes(ctx, binaural);
-    await _syncAmbientLayers(ctx, _lastAmbientVolumes);
-    _isRunning = true;
+    await _syncAmbientLayers(ctx, _lastAmbientVolumes, token);
+
+    if (token != _sessionToken || !_isRunning) return;
+
+    await _startMediaAnchorBounded(mediaMetadata);
     _setMediaPlaybackState('playing');
   }
 
@@ -119,30 +153,36 @@ class WebAudioEngine implements AudioEngine {
   Future<void> pause({
     Duration fadeOut = const Duration(milliseconds: 200),
   }) async {
+    final token = ++_sessionToken;
     if (!_isRunning) {
       _pauseMediaAnchor();
       _setMediaPlaybackState('paused');
       return;
     }
 
+    _isRunning = false;
     final ctx = _ctx;
     final master = _masterGain;
-    if (ctx != null && master != null) {
+    if (ctx != null && master != null && ctx.state != 'closed') {
       final seconds = math.max(fadeOut.inMilliseconds / 1000.0, 0.03);
       final now = ctx.currentTime;
       master.gain.cancelScheduledValues(now);
       master.gain.setValueAtTime(math.max(master.gain.value, _minGain), now);
       master.gain.linearRampToValueAtTime(_minGain, now + seconds);
       await Future<void>.delayed(fadeOut + const Duration(milliseconds: 25));
+
+      // Abort teardown if the user resumed playback before the fade finished.
+      if (token != _sessionToken) return;
+
       _teardownRunningNodes();
       try {
-        await ctx.suspend().toDart;
+        await ctx.suspend().toDart.timeout(_resumeTimeout);
       } catch (_) {}
     } else {
       _teardownRunningNodes();
     }
 
-    _isRunning = false;
+    if (token != _sessionToken) return;
     _pauseMediaAnchor();
     _setMediaPlaybackState('paused');
   }
@@ -167,13 +207,16 @@ class WebAudioEngine implements AudioEngine {
     Duration fadeOut = const Duration(milliseconds: 200),
   }) async {
     await pause(fadeOut: fadeOut);
-    _setMediaPlaybackState('none');
+    if (!_isRunning) {
+      _setMediaPlaybackState('none');
+    }
   }
 
   @override
   void updateBinaural(BinauralParams params) {
+    _lastBinaural = params;
     final ctx = _ctx;
-    if (!_isRunning || ctx == null) return;
+    if (!_isRunning || ctx == null || ctx.state == 'closed') return;
 
     final now = ctx.currentTime;
     final left = _leftOsc;
@@ -194,14 +237,14 @@ class WebAudioEngine implements AudioEngine {
     final clamped = volume.clamp(0.0, 1.0);
     _lastAmbientVolumes[trackId] = clamped;
     final ctx = _ctx;
-    if (!_isRunning || ctx == null) return;
+    if (!_isRunning || ctx == null || ctx.state == 'closed') return;
 
     final existing = _activeLayers[trackId];
     if (clamped <= 0.001) {
       if (existing != null) {
         final now = ctx.currentTime;
         existing.gain.gain.setTargetAtTime(0.0, now, _paramTimeConstant);
-        unawaited(_stopLayerAfterDelay(trackId, existing));
+        unawaited(_stopLayerAfterDelay(trackId, existing, _sessionToken));
       }
       return;
     }
@@ -212,8 +255,8 @@ class WebAudioEngine implements AudioEngine {
         ctx.currentTime,
         _paramTimeConstant,
       );
-    } else {
-      unawaited(_startAmbientLayer(ctx, trackId, clamped));
+    } else if (!_startingLayers.contains(trackId)) {
+      unawaited(_startAmbientLayer(ctx, trackId, clamped, _sessionToken));
     }
   }
 
@@ -222,7 +265,9 @@ class WebAudioEngine implements AudioEngine {
     _lastMasterVolume = volume.clamp(0.0, 1.0);
     final ctx = _ctx;
     final master = _masterGain;
-    if (!_isRunning || ctx == null || master == null) return;
+    if (!_isRunning || ctx == null || master == null || ctx.state == 'closed') {
+      return;
+    }
     master.gain.setTargetAtTime(
       math.max(_lastMasterVolume, _minGain),
       ctx.currentTime,
@@ -242,26 +287,37 @@ class WebAudioEngine implements AudioEngine {
 
   @override
   Future<void> dispose() async {
-    _teardownRunningNodes();
+    _sessionToken++;
     _isRunning = false;
+    _teardownRunningNodes();
     _disposeMediaAnchor();
     _unbindMediaSessionHandlers();
     final ctx = _ctx;
+    _detachContextListener(ctx);
     _ctx = null;
-    if (ctx != null) {
+    if (ctx != null && ctx.state != 'closed') {
       try {
-        await ctx.close().toDart;
+        await ctx.close().toDart.timeout(_resumeTimeout);
       } catch (_) {}
     }
   }
 
   // ---------------------------------------------------------------------------
-  // Core Web Audio Graph Setup
+  // Core Web Audio Graph Setup & Automatic Recovery
   // ---------------------------------------------------------------------------
 
   web.AudioContext _ensureAudioContext() {
     final existing = _ctx;
-    if (existing != null) return existing;
+    if (existing != null && existing.state != 'closed') return existing;
+
+    // If the browser permanently closed the previous AudioContext (common on
+    // mobile browsers after long background sleep), rebuild clean state.
+    if (existing != null) {
+      _detachContextListener(existing);
+      _teardownRunningNodes();
+      _noiseBuffers.clear();
+      _decodedAssetCache.clear();
+    }
 
     final ctx = web.AudioContext();
     final master = ctx.createGain();
@@ -279,6 +335,19 @@ class WebAudioEngine implements AudioEngine {
     ambientBus.gain.value = 1.0;
     ambientBus.connect(master);
 
+    // Self-heal if the OS momentarily interrupts or suspends the AudioContext
+    // while playback is supposed to remain active.
+    _ctxStateChangeListener = ((web.Event _) {
+      if (!_isRunning) return;
+      final state = ctx.state;
+      if (state == 'suspended' || state == 'interrupted') {
+        unawaited(_resumeContextBounded(ctx));
+      } else if (state == 'closed') {
+        unawaited(_rebuildGraphAfterClose());
+      }
+    }).toJS;
+    ctx.addEventListener('statechange', _ctxStateChangeListener);
+
     _ctx = ctx;
     _masterGain = master;
     _binauralGain = binauralGain;
@@ -287,11 +356,32 @@ class WebAudioEngine implements AudioEngine {
     return ctx;
   }
 
-  Future<void> _resumeContext(web.AudioContext ctx) async {
-    if (ctx.state == 'suspended') {
+  void _detachContextListener(web.AudioContext? ctx) {
+    if (ctx != null && _ctxStateChangeListener != null) {
       try {
-        await ctx.resume().toDart;
+        ctx.removeEventListener('statechange', _ctxStateChangeListener);
       } catch (_) {}
+    }
+    _ctxStateChangeListener = null;
+  }
+
+  Future<void> _rebuildGraphAfterClose() async {
+    if (!_isRunning) return;
+    final token = _sessionToken;
+    final ctx = _ensureAudioContext();
+    await _resumeContextBounded(ctx);
+    if (!_isRunning || token != _sessionToken) return;
+    _startBinauralNodes(ctx, _lastBinaural);
+    await _syncAmbientLayers(ctx, _lastAmbientVolumes, token);
+  }
+
+  Future<void> _resumeContextBounded(web.AudioContext ctx) async {
+    if (ctx.state == 'running' || ctx.state == 'closed') return;
+    try {
+      await ctx.resume().toDart.timeout(_resumeTimeout);
+    } catch (_) {
+      // Never block playback setup if browser autoplay policy holds resume()
+      // pending (e.g., headless tests or background resume).
     }
   }
 
@@ -340,6 +430,7 @@ class WebAudioEngine implements AudioEngine {
 
   void _teardownRunningNodes() {
     _stopBinauralNodes();
+    _startingLayers.clear();
     for (final handle in _activeLayers.values) {
       handle.dispose();
     }
@@ -356,16 +447,27 @@ class WebAudioEngine implements AudioEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // Hybrid Ambient Soundscape Layers (Recorded Loop + Organic Procedural Synth)
+  // Hybrid Ambient Soundscape Layers (Optional Bundled Loop + Procedural Synth)
   // ---------------------------------------------------------------------------
+
+  Future<void> _loadBundledAssetManifest() async {
+    if (_bundledAssetKeys != null) return;
+    try {
+      final manifest = await AssetManifest.loadFromAssetBundle(rootBundle);
+      _bundledAssetKeys = manifest.listAssets().toSet();
+    } catch (_) {
+      _bundledAssetKeys = const {};
+    }
+  }
 
   Future<void> _syncAmbientLayers(
     web.AudioContext ctx,
     Map<String, double> volumes,
+    int token,
   ) async {
     for (final entry in volumes.entries) {
       if (entry.value > 0.001) {
-        await _startAmbientLayer(ctx, entry.key, entry.value);
+        await _startAmbientLayer(ctx, entry.key, entry.value, token);
       }
     }
   }
@@ -373,8 +475,10 @@ class WebAudioEngine implements AudioEngine {
   Future<void> _stopLayerAfterDelay(
     String trackId,
     _AmbientLayerHandle handle,
+    int token,
   ) async {
     await Future<void>.delayed(const Duration(milliseconds: 120));
+    if (token != _sessionToken) return;
     if ((_lastAmbientVolumes[trackId] ?? 0.0) <= 0.001 &&
         identical(_activeLayers[trackId], handle)) {
       _activeLayers.remove(trackId);
@@ -386,7 +490,10 @@ class WebAudioEngine implements AudioEngine {
     web.AudioContext ctx,
     String trackId,
     double volume,
+    int token,
   ) async {
+    if (!_isRunning || token != _sessionToken) return;
+
     if (_activeLayers.containsKey(trackId)) {
       _activeLayers[trackId]!.gain.gain.setTargetAtTime(
         _ambientTargetGain(volume),
@@ -396,42 +503,55 @@ class WebAudioEngine implements AudioEngine {
       return;
     }
 
-    final layerGain = ctx.createGain();
-    layerGain.gain.setValueAtTime(_minGain, ctx.currentTime);
-    layerGain.gain.setTargetAtTime(
-      _ambientTargetGain(volume),
-      ctx.currentTime,
-      0.06,
-    );
-    layerGain.connect(_ambientBusGain!);
+    if (_startingLayers.contains(trackId)) return;
+    _startingLayers.add(trackId);
 
-    final track = findAmbientTrack(trackId);
-    web.AudioBuffer? recordedBuffer;
-    if (track?.optionalAssetPath != null) {
-      recordedBuffer = await _tryLoadOptionalAsset(
-        ctx,
-        track!.optionalAssetPath!,
+    try {
+      final track = findAmbientTrack(trackId);
+      web.AudioBuffer? recordedBuffer;
+      final optionalPath = track?.optionalAssetPath;
+      if (optionalPath != null &&
+          (_bundledAssetKeys?.contains(optionalPath) ?? false)) {
+        recordedBuffer = await _tryLoadBundledAsset(ctx, optionalPath);
+      }
+
+      // Re-check session validity and latest target volume after any async load.
+      final latestVolume = _lastAmbientVolumes[trackId] ?? 0.0;
+      if (!_isRunning || token != _sessionToken || latestVolume <= 0.001) {
+        return;
+      }
+
+      final layerGain = ctx.createGain();
+      layerGain.gain.setValueAtTime(_minGain, ctx.currentTime);
+      layerGain.gain.setTargetAtTime(
+        _ambientTargetGain(latestVolume),
+        ctx.currentTime,
+        0.06,
       );
-    }
+      layerGain.connect(_ambientBusGain!);
 
-    // Re-check in case playback stopped or muted while awaiting asset probe.
-    if (!_isRunning || (_lastAmbientVolumes[trackId] ?? 0.0) <= 0.001) {
-      try {
-        layerGain.disconnect();
-      } catch (_) {}
-      return;
-    }
+      final _AmbientLayerHandle handle;
+      if (recordedBuffer != null) {
+        handle = _buildLoopingBufferLayer(
+          ctx,
+          trackId,
+          recordedBuffer,
+          layerGain,
+          token,
+        );
+      } else {
+        handle = _buildProceduralLayer(ctx, trackId, layerGain, token);
+      }
 
-    final _AmbientLayerHandle handle;
-    if (recordedBuffer != null) {
-      handle = _buildLoopingBufferLayer(ctx, recordedBuffer, layerGain);
-    } else {
-      handle = _buildProceduralLayer(ctx, trackId, layerGain);
+      // Dispose any previously registered handle defensively.
+      _activeLayers.remove(trackId)?.dispose();
+      _activeLayers[trackId] = handle;
+    } finally {
+      _startingLayers.remove(trackId);
     }
-    _activeLayers[trackId] = handle;
   }
 
-  Future<web.AudioBuffer?> _tryLoadOptionalAsset(
+  Future<web.AudioBuffer?> _tryLoadBundledAsset(
     web.AudioContext ctx,
     String assetPath,
   ) async {
@@ -439,14 +559,14 @@ class WebAudioEngine implements AudioEngine {
       return _decodedAssetCache[assetPath];
     }
     try {
-      // Flutter web bundles declared assets under `assets/<assetPath>`.
-      final response = await web.window.fetch('assets/$assetPath'.toJS).toDart;
-      if (!response.ok) {
-        _decodedAssetCache[assetPath] = null;
-        return null;
-      }
-      final arrayBuffer = await response.arrayBuffer().toDart;
-      final decoded = await ctx.decodeAudioData(arrayBuffer).toDart;
+      final byteData = await rootBundle.load(assetPath);
+      final bytes = byteData.buffer.asUint8List(
+        byteData.offsetInBytes,
+        byteData.lengthInBytes,
+      );
+      // Copy into an independent ArrayBuffer for decodeAudioData.
+      final jsBuffer = Uint8List.fromList(bytes).buffer.toJS;
+      final decoded = await ctx.decodeAudioData(jsBuffer).toDart;
       _decodedAssetCache[assetPath] = decoded;
       return decoded;
     } catch (_) {
@@ -455,14 +575,51 @@ class WebAudioEngine implements AudioEngine {
     }
   }
 
+  /// Creates a looping [web.AudioBufferSourceNode] with explicit `loopStart` /
+  /// `loopEnd` bounds and an `onended` watchdog that self-heals if a browser
+  /// prematurely ends a looping source during a long session.
+  web.AudioBufferSourceNode _createLoopingSource(
+    web.AudioContext ctx,
+    web.AudioBuffer buffer, {
+    required String trackId,
+    required int token,
+  }) {
+    final source = ctx.createBufferSource()
+      ..buffer = buffer
+      ..loop = true
+      ..loopStart = 0
+      ..loopEnd = buffer.duration;
+
+    source.onended = ((web.Event _) {
+      // A looping source should never end on its own while running. If a
+      // browser prematurely stops it (e.g., background/wake glitch), restart
+      // the layer cleanly so ambient audio never goes silent.
+      if (!_isRunning || token != _sessionToken) return;
+      final targetVol = _lastAmbientVolumes[trackId] ?? 0.0;
+      if (targetVol <= 0.001) return;
+      final current = _activeLayers[trackId];
+      if (current == null || current.disposed) return;
+
+      _activeLayers.remove(trackId)?.dispose();
+      unawaited(_startAmbientLayer(ctx, trackId, targetVol, token));
+    }).toJS;
+
+    return source;
+  }
+
   _AmbientLayerHandle _buildLoopingBufferLayer(
     web.AudioContext ctx,
+    String trackId,
     web.AudioBuffer buffer,
     web.GainNode outputGain,
+    int token,
   ) {
-    final source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.loop = true;
+    final source = _createLoopingSource(
+      ctx,
+      buffer,
+      trackId: trackId,
+      token: token,
+    );
     source.connect(outputGain);
     source.start();
     return _AmbientLayerHandle(gain: outputGain, stoppables: [source]);
@@ -499,47 +656,52 @@ class WebAudioEngine implements AudioEngine {
     web.AudioContext ctx,
     String trackId,
     web.GainNode outputGain,
+    int token,
   ) {
     switch (trackId) {
       case AmbientTrackIds.whiteNoise:
       case AmbientTrackIds.pinkNoise:
       case AmbientTrackIds.brownNoise:
         final buf = _getOrCreateNoiseBuffer(ctx, trackId);
-        return _buildLoopingBufferLayer(ctx, buf, outputGain);
+        return _buildLoopingBufferLayer(ctx, trackId, buf, outputGain, token);
 
       case AmbientTrackIds.steadyRain:
-        return _buildSteadyRain(ctx, outputGain);
+        return _buildSteadyRain(ctx, trackId, outputGain, token);
 
       case AmbientTrackIds.distantThunder:
-        return _buildDistantThunder(ctx, outputGain);
+        return _buildDistantThunder(ctx, trackId, outputGain, token);
 
       case AmbientTrackIds.oceanWaves:
-        return _buildOceanWaves(ctx, outputGain);
+        return _buildOceanWaves(ctx, trackId, outputGain, token);
 
       case AmbientTrackIds.forestWind:
-        return _buildForestWind(ctx, outputGain);
+        return _buildForestWind(ctx, trackId, outputGain, token);
 
       case AmbientTrackIds.cracklingFireplace:
-        return _buildFireplace(ctx, outputGain);
+        return _buildFireplace(ctx, trackId, outputGain, token);
 
       default:
         final buf = _getOrCreateNoiseBuffer(ctx, AmbientTrackIds.pinkNoise);
-        return _buildLoopingBufferLayer(ctx, buf, outputGain);
+        return _buildLoopingBufferLayer(ctx, trackId, buf, outputGain, token);
     }
   }
 
-  /// Steady Rain: warm rainfall bed + crisp surface patter + subtle stochastic droplets.
+  /// Steady Rain: warm rainfall bed + crisp surface patter + subtle modulation.
   _AmbientLayerHandle _buildSteadyRain(
     web.AudioContext ctx,
+    String trackId,
     web.GainNode outputGain,
+    int token,
   ) {
     final pinkBuf = _getOrCreateNoiseBuffer(ctx, AmbientTrackIds.pinkNoise);
     final whiteBuf = _getOrCreateNoiseBuffer(ctx, AmbientTrackIds.whiteNoise);
 
-    // Bed 1: Warm mid-low rainfall body.
-    final bedSrc = ctx.createBufferSource()
-      ..buffer = pinkBuf
-      ..loop = true;
+    final bedSrc = _createLoopingSource(
+      ctx,
+      pinkBuf,
+      trackId: trackId,
+      token: token,
+    );
     final bedFilter = ctx.createBiquadFilter()
       ..type = 'bandpass'
       ..frequency.value = 780
@@ -549,10 +711,12 @@ class WebAudioEngine implements AudioEngine {
     bedFilter.connect(bedGain);
     bedGain.connect(outputGain);
 
-    // Bed 2: Soft high-frequency raindrop mist.
-    final mistSrc = ctx.createBufferSource()
-      ..buffer = whiteBuf
-      ..loop = true;
+    final mistSrc = _createLoopingSource(
+      ctx,
+      whiteBuf,
+      trackId: trackId,
+      token: token,
+    );
     final mistFilter = ctx.createBiquadFilter()
       ..type = 'bandpass'
       ..frequency.value = 3200
@@ -562,7 +726,6 @@ class WebAudioEngine implements AudioEngine {
     mistFilter.connect(mistGain);
     mistGain.connect(outputGain);
 
-    // Gentle modulation so rainfall breathes subtly rather than sounding static.
     final lfo = ctx.createOscillator()
       ..type = 'sine'
       ..frequency.value = 0.09;
@@ -584,14 +747,18 @@ class WebAudioEngine implements AudioEngine {
   /// Distant Thunder: low ambient storm rumble + organic randomized distant rolls.
   _AmbientLayerHandle _buildDistantThunder(
     web.AudioContext ctx,
+    String trackId,
     web.GainNode outputGain,
+    int token,
   ) {
     final brownBuf = _getOrCreateNoiseBuffer(ctx, AmbientTrackIds.brownNoise);
 
-    // Subtle constant distant storm floor.
-    final floorSrc = ctx.createBufferSource()
-      ..buffer = brownBuf
-      ..loop = true;
+    final floorSrc = _createLoopingSource(
+      ctx,
+      brownBuf,
+      trackId: trackId,
+      token: token,
+    );
     final floorFilter = ctx.createBiquadFilter()
       ..type = 'lowpass'
       ..frequency.value = 110;
@@ -601,10 +768,12 @@ class WebAudioEngine implements AudioEngine {
     floorGain.connect(outputGain);
     floorSrc.start();
 
-    // Rolling thunder envelope generator.
-    final rumbleSrc = ctx.createBufferSource()
-      ..buffer = brownBuf
-      ..loop = true;
+    final rumbleSrc = _createLoopingSource(
+      ctx,
+      brownBuf,
+      trackId: trackId,
+      token: token,
+    );
     final rumbleFilter = ctx.createBiquadFilter()
       ..type = 'lowpass'
       ..frequency.value = 145
@@ -619,7 +788,9 @@ class WebAudioEngine implements AudioEngine {
 
     final rng = math.Random();
     void scheduleRoll() {
-      if (!_isRunning) return;
+      if (!_isRunning || token != _sessionToken || ctx.state != 'running') {
+        return;
+      }
       final now = ctx.currentTime;
       final peak = 0.55 + rng.nextDouble() * 0.45;
       final attack = 0.4 + rng.nextDouble() * 0.8;
@@ -629,13 +800,11 @@ class WebAudioEngine implements AudioEngine {
       rumbleEnv.gain.cancelScheduledValues(now);
       rumbleEnv.gain.setValueAtTime(0.0001, now);
       rumbleEnv.gain.linearRampToValueAtTime(peak, now + attack);
-      // Secondary distant echo swell.
       rumbleEnv.gain.linearRampToValueAtTime(peak * 0.45, now + attack + 0.9);
       rumbleEnv.gain.linearRampToValueAtTime(peak * 0.65, now + attack + 1.6);
       rumbleEnv.gain.exponentialRampToValueAtTime(0.0001, now + attack + tail);
     }
 
-    // Trigger an initial gentle roll shortly after enabling, then every 12–20 s.
     final initialTimer = Timer(const Duration(seconds: 2), scheduleRoll);
     final periodicTimer = Timer.periodic(
       const Duration(seconds: 14),
@@ -653,15 +822,19 @@ class WebAudioEngine implements AudioEngine {
   /// Ocean Waves: slow dual-phase surf swells with rhythmic shore foam wash.
   _AmbientLayerHandle _buildOceanWaves(
     web.AudioContext ctx,
+    String trackId,
     web.GainNode outputGain,
+    int token,
   ) {
     final pinkBuf = _getOrCreateNoiseBuffer(ctx, AmbientTrackIds.pinkNoise);
     final brownBuf = _getOrCreateNoiseBuffer(ctx, AmbientTrackIds.brownNoise);
 
-    // Deep surf swell.
-    final swellSrc = ctx.createBufferSource()
-      ..buffer = brownBuf
-      ..loop = true;
+    final swellSrc = _createLoopingSource(
+      ctx,
+      brownBuf,
+      trackId: trackId,
+      token: token,
+    );
     final swellFilter = ctx.createBiquadFilter()
       ..type = 'lowpass'
       ..frequency.value = 320;
@@ -669,7 +842,7 @@ class WebAudioEngine implements AudioEngine {
 
     final waveLfo = ctx.createOscillator()
       ..type = 'sine'
-      ..frequency.value = 0.11; // ~9-second natural ocean wave period.
+      ..frequency.value = 0.11;
     final waveLfoGain = ctx.createGain()..gain.value = 0.36;
     waveLfo.connect(waveLfoGain);
     waveLfoGain.connect(swellGain.gain);
@@ -678,10 +851,12 @@ class WebAudioEngine implements AudioEngine {
     swellFilter.connect(swellGain);
     swellGain.connect(outputGain);
 
-    // Retreating high-frequency shore foam.
-    final foamSrc = ctx.createBufferSource()
-      ..buffer = pinkBuf
-      ..loop = true;
+    final foamSrc = _createLoopingSource(
+      ctx,
+      pinkBuf,
+      trackId: trackId,
+      token: token,
+    );
     final foamFilter = ctx.createBiquadFilter()
       ..type = 'bandpass'
       ..frequency.value = 1350
@@ -721,13 +896,18 @@ class WebAudioEngine implements AudioEngine {
   /// Forest Wind: dual slowly drifting stereo bandpass noise gusts.
   _AmbientLayerHandle _buildForestWind(
     web.AudioContext ctx,
+    String trackId,
     web.GainNode outputGain,
+    int token,
   ) {
     final pinkBuf = _getOrCreateNoiseBuffer(ctx, AmbientTrackIds.pinkNoise);
 
-    final src1 = ctx.createBufferSource()
-      ..buffer = pinkBuf
-      ..loop = true;
+    final src1 = _createLoopingSource(
+      ctx,
+      pinkBuf,
+      trackId: trackId,
+      token: token,
+    );
     final filter1 = ctx.createBiquadFilter()
       ..type = 'bandpass'
       ..frequency.value = 340
@@ -747,9 +927,12 @@ class WebAudioEngine implements AudioEngine {
     gain1.connect(pan1);
     pan1.connect(outputGain);
 
-    final src2 = ctx.createBufferSource()
-      ..buffer = pinkBuf
-      ..loop = true;
+    final src2 = _createLoopingSource(
+      ctx,
+      pinkBuf,
+      trackId: trackId,
+      token: token,
+    );
     final filter2 = ctx.createBiquadFilter()
       ..type = 'bandpass'
       ..frequency.value = 620
@@ -793,15 +976,19 @@ class WebAudioEngine implements AudioEngine {
   /// Crackling Fireplace: warm hearth rumble + stochastic soft wood-pop crackles.
   _AmbientLayerHandle _buildFireplace(
     web.AudioContext ctx,
+    String trackId,
     web.GainNode outputGain,
+    int token,
   ) {
     final brownBuf = _getOrCreateNoiseBuffer(ctx, AmbientTrackIds.brownNoise);
     final whiteBuf = _getOrCreateNoiseBuffer(ctx, AmbientTrackIds.whiteNoise);
 
-    // Warm low fire rumble.
-    final hearthSrc = ctx.createBufferSource()
-      ..buffer = brownBuf
-      ..loop = true;
+    final hearthSrc = _createLoopingSource(
+      ctx,
+      brownBuf,
+      trackId: trackId,
+      token: token,
+    );
     final hearthFilter = ctx.createBiquadFilter()
       ..type = 'lowpass'
       ..frequency.value = 240;
@@ -819,10 +1006,12 @@ class WebAudioEngine implements AudioEngine {
     hearthSrc.start();
     flickerLfo.start();
 
-    // Soft ember crackle bursts.
-    final crackleSrc = ctx.createBufferSource()
-      ..buffer = whiteBuf
-      ..loop = true;
+    final crackleSrc = _createLoopingSource(
+      ctx,
+      whiteBuf,
+      trackId: trackId,
+      token: token,
+    );
     final crackleFilter = ctx.createBiquadFilter()
       ..type = 'bandpass'
       ..frequency.value = 2600
@@ -837,7 +1026,12 @@ class WebAudioEngine implements AudioEngine {
 
     final rng = math.Random();
     final crackleTimer = Timer.periodic(const Duration(milliseconds: 220), (_) {
-      if (!_isRunning || rng.nextDouble() > 0.38) return;
+      if (!_isRunning ||
+          token != _sessionToken ||
+          ctx.state != 'running' ||
+          rng.nextDouble() > 0.38) {
+        return;
+      }
       final now = ctx.currentTime;
       final popGain = 0.08 + rng.nextDouble() * 0.24;
       final freq = 1800 + rng.nextDouble() * 2600;
@@ -885,11 +1079,17 @@ class WebAudioEngine implements AudioEngine {
         ..preload = 'auto'
         ..muted = false
         ..volume = 1.0;
+      audio.style.display = 'none';
+      // Attach to DOM so Chromium does not GC or aggressively suspend the anchor.
+      web.document.body?.append(audio);
 
-      // Sync OS-initiated pauses/resumes (e.g., headphone unplug, hardware media
-      // key routed directly to `<audio>`, or incoming audio focus interruption).
+      // Sync OS-initiated pauses/resumes (headphone unplug, audio focus loss,
+      // or browsers that route hardware Play/Pause directly to `<audio>`).
       _anchorPauseListener = ((web.Event _) {
         if (_isSyncingAnchor) return;
+        // Ignore a pause triggered by reaching the end of a non-looped clip;
+        // `_anchorEndedListener` will cleanly rewind and keep looping.
+        if (audio.ended) return;
         if (_isRunning) {
           _onPauseHandler?.call();
         }
@@ -900,9 +1100,21 @@ class WebAudioEngine implements AudioEngine {
           _onPlayHandler?.call();
         }
       }).toJS;
+      _anchorEndedListener = ((web.Event _) {
+        if (!_isRunning) return;
+        _isSyncingAnchor = true;
+        try {
+          audio.currentTime = 0;
+          unawaited(audio.play().toDart.catchError((Object _) => null));
+        } catch (_) {
+        } finally {
+          _isSyncingAnchor = false;
+        }
+      }).toJS;
 
       audio.addEventListener('pause', _anchorPauseListener);
       audio.addEventListener('play', _anchorPlayListener);
+      audio.addEventListener('ended', _anchorEndedListener);
 
       _anchorBlobUrl = url;
       _mediaAnchor = audio;
@@ -911,7 +1123,7 @@ class WebAudioEngine implements AudioEngine {
     }
   }
 
-  Future<void> _startMediaAnchor(MediaMetadataInfo metadata) async {
+  Future<void> _startMediaAnchorBounded(MediaMetadataInfo metadata) async {
     _ensureMediaAnchor();
     _setMediaMetadata(metadata);
     final anchor = _mediaAnchor;
@@ -920,7 +1132,7 @@ class WebAudioEngine implements AudioEngine {
     _isSyncingAnchor = true;
     try {
       if (anchor.paused) {
-        await anchor.play().toDart;
+        await anchor.play().toDart.timeout(_resumeTimeout);
       }
     } catch (_) {
       // Autoplay policies may block if called outside a user gesture; Web Audio
@@ -953,14 +1165,19 @@ class WebAudioEngine implements AudioEngine {
       if (_anchorPlayListener != null) {
         anchor.removeEventListener('play', _anchorPlayListener);
       }
+      if (_anchorEndedListener != null) {
+        anchor.removeEventListener('ended', _anchorEndedListener);
+      }
       try {
         anchor.pause();
         anchor.src = '';
+        anchor.remove();
       } catch (_) {}
     }
     _mediaAnchor = null;
     _anchorPauseListener = null;
     _anchorPlayListener = null;
+    _anchorEndedListener = null;
 
     final blobUrl = _anchorBlobUrl;
     if (blobUrl != null) {
@@ -1041,13 +1258,17 @@ class _AmbientLayerHandle {
   final List<web.AudioScheduledSourceNode> stoppables;
   final List<web.AudioNode> extraNodes;
   final List<Timer> timers;
+  bool disposed = false;
 
   void dispose() {
+    if (disposed) return;
+    disposed = true;
     for (final timer in timers) {
       timer.cancel();
     }
     for (final src in stoppables) {
       try {
+        src.onended = null;
         src.stop();
         src.disconnect();
       } catch (_) {}
