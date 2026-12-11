@@ -20,18 +20,22 @@ class MixerController extends ChangeNotifier {
     required this._engine,
     required this._presetRepository,
     this._prefs,
+    this.autoFocusTimeout = defaultAutoFocusTimeout,
   });
 
   static const String _lastMixKey = 'ambient_app_last_mix_v1';
   static const Duration _sleepFadeDuration = Duration(seconds: 15);
+  static const Duration defaultAutoFocusTimeout = Duration(minutes: 1);
 
   final AudioEngine _engine;
   final PresetRepository _presetRepository;
+  final Duration? autoFocusTimeout;
   SharedPreferences? _prefs;
 
   MixerState _state = MixerState.initial();
   List<AppPreset> _customPresets = const [];
   Timer? _sleepTicker;
+  Timer? _autoFocusTimer;
   bool _initialized = false;
   bool _disposed = false;
 
@@ -77,6 +81,7 @@ class MixerController extends ChangeNotifier {
       isFadingOut: false,
       isMinimalView: enterMinimalView ? true : _state.isMinimalView,
     );
+    _syncAutoFocusTimer();
     _safeNotify();
 
     final metadata = _buildMediaMetadata();
@@ -103,6 +108,7 @@ class MixerController extends ChangeNotifier {
   Future<void> pause() async {
     if (!_state.isPlaying) return;
     _cancelSleepTicker();
+    _cancelAutoFocusTimer();
     _state = _state.copyWith(status: PlaybackStatus.paused, isFadingOut: false);
     _safeNotify();
     await _engine.pause();
@@ -120,6 +126,7 @@ class MixerController extends ChangeNotifier {
   /// Stops playback and resets any active sleep timer countdown.
   Future<void> stop() async {
     _cancelSleepTicker();
+    _cancelAutoFocusTimer();
     _state = _state.copyWith(
       status: PlaybackStatus.stopped,
       remainingTime: _state.timerDuration,
@@ -134,11 +141,19 @@ class MixerController extends ChangeNotifier {
   void setMinimalView(bool minimal) {
     if (_state.isMinimalView == minimal) return;
     _state = _state.copyWith(isMinimalView: minimal);
+    _syncAutoFocusTimer();
     _safeNotify();
+  }
+
+  /// Resets the inactivity timer that automatically returns to Focus View while playing.
+  void recordUserInteraction() {
+    if (_disposed || !_state.isPlaying || _state.isMinimalView) return;
+    _resetAutoFocusTimer();
   }
 
   /// Applies a built-in or custom preset immediately (smoothly updating live audio).
   void applyPreset(AppPreset preset) {
+    recordUserInteraction();
     final nextAmbient = Map<String, double>.unmodifiable(preset.ambientVolumes);
     final prevTracks = _state.ambientVolumes.keys.toSet();
     final nextTracks = nextAmbient.keys.toSet();
@@ -190,6 +205,7 @@ class MixerController extends ChangeNotifier {
   }
 
   void _updateBinaural(BinauralParams next) {
+    recordUserInteraction();
     _state = _state.copyWith(
       binaural: next,
       clearActivePresetId: true,
@@ -205,6 +221,7 @@ class MixerController extends ChangeNotifier {
   }
 
   void setAmbientVolume(String trackId, double volume) {
+    recordUserInteraction();
     final clamped = volume.clamp(0.0, 1.0);
     final updated = Map<String, double>.from(_state.ambientVolumes);
     if (clamped <= 0.001) {
@@ -233,6 +250,7 @@ class MixerController extends ChangeNotifier {
   }
 
   void setMasterVolume(double volume) {
+    recordUserInteraction();
     final clamped = volume.clamp(0.0, 1.0);
     _state = _state.copyWith(masterVolume: clamped);
     _safeNotify();
@@ -245,6 +263,7 @@ class MixerController extends ChangeNotifier {
 
   /// Sets or clears (`null` = continuous) the session sleep timer.
   void setSleepTimer(Duration? duration) {
+    recordUserInteraction();
     _cancelSleepTicker();
     if (duration == null || duration <= Duration.zero) {
       _state = _state.copyWith(clearTimer: true, isFadingOut: false);
@@ -266,6 +285,7 @@ class MixerController extends ChangeNotifier {
     required String name,
     String description = '',
   }) async {
+    recordUserInteraction();
     final trimmedName = name.trim().isEmpty ? 'Custom Mix' : name.trim();
     final preset = AppPreset(
       id: 'custom_${DateTime.now().microsecondsSinceEpoch}',
@@ -291,6 +311,7 @@ class MixerController extends ChangeNotifier {
 
   /// Deletes a saved custom preset by [id].
   Future<void> deleteCustomPreset(String id) async {
+    recordUserInteraction();
     _customPresets = _customPresets
         .where((p) => p.id != id)
         .toList(growable: false);
@@ -302,6 +323,36 @@ class MixerController extends ChangeNotifier {
     }
     _safeNotify();
     await _presetRepository.saveCustomPresets(_customPresets);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Auto-Focus View Inactivity Timer
+  // ---------------------------------------------------------------------------
+
+  void _syncAutoFocusTimer() {
+    if (_state.isPlaying && !_state.isMinimalView) {
+      _resetAutoFocusTimer();
+    } else {
+      _cancelAutoFocusTimer();
+    }
+  }
+
+  void _resetAutoFocusTimer() {
+    _cancelAutoFocusTimer();
+    final timeout = autoFocusTimeout;
+    if (_disposed || timeout == null || timeout <= Duration.zero) return;
+    if (!_state.isPlaying || _state.isMinimalView) return;
+
+    _autoFocusTimer = Timer(timeout, () {
+      if (_disposed || !_state.isPlaying || _state.isMinimalView) return;
+      _state = _state.copyWith(isMinimalView: true);
+      _safeNotify();
+    });
+  }
+
+  void _cancelAutoFocusTimer() {
+    _autoFocusTimer?.cancel();
+    _autoFocusTimer = null;
   }
 
   // ---------------------------------------------------------------------------
@@ -341,6 +392,7 @@ class MixerController extends ChangeNotifier {
   }
 
   Future<void> _finishSleepTimer() async {
+    _cancelAutoFocusTimer();
     final wasAlreadyFading = _state.isFadingOut;
     _state = _state.copyWith(
       status: PlaybackStatus.stopped,
@@ -436,6 +488,7 @@ class MixerController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _cancelSleepTicker();
+    _cancelAutoFocusTimer();
     unawaited(_engine.dispose());
     super.dispose();
   }

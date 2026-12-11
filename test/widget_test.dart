@@ -75,4 +75,46 @@ void main() {
     expect(find.text('Ambient App'), findsOneWidget);
     expect(find.text('Play'), findsOneWidget);
   });
+
+  testWidgets(
+    'auto-switches from Configuring to Focus View after inactivity while playing',
+    (WidgetTester tester) async {
+      final engine = FakeAudioEngine();
+
+      await tester.binding.setSurfaceSize(const Size(1280, 860));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      await tester.pumpWidget(
+        AmbientApp(
+          audioEngine: engine,
+          presetRepository: PresetRepository(),
+          autoFocusTimeout: const Duration(seconds: 60),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Start playback, then open Configure while audio keeps playing.
+      await tester.tap(find.text('Start Session'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byType(PlayingPulseOrb), findsOneWidget);
+
+      await tester.tap(find.text('Configure'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('Binaural Beats'), findsOneWidget);
+
+      // Interact after 40 seconds -> timer resets, stays in Configuring view.
+      await tester.pump(const Duration(seconds: 40));
+      await tester.tap(find.text('Ambient App'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 40));
+      expect(find.text('Binaural Beats'), findsOneWidget);
+
+      // Remaining 20+ seconds without interaction -> automatically enters Focus View.
+      await tester.pump(const Duration(seconds: 21));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byType(PlayingPulseOrb), findsOneWidget);
+    },
+  );
 }
