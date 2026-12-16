@@ -36,8 +36,10 @@ jobs:
           dart run tool/check_assets.dart
           flutter test
 
-      - name: Build Flutter Web PWA
-        run: flutter build web --release --base-href /ambient_app/ --web-content-hash
+      - name: Build self-hosted offline Flutter Web PWA
+        run: |
+          flutter build web --release --base-href /ambient_app/ --no-web-resources-cdn --web-content-hash
+          dart run tool/stamp_sw.dart build/web
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v6
