@@ -13,7 +13,8 @@ dart run tool/check_assets.dart
 echo "==> Running unit and widget tests..."
 flutter test
 
-echo "==> Verifying production Web build..."
-flutter build web --release --base-href /ambient_app/
+echo "==> Verifying self-hosted offline production Web build..."
+flutter build web --release --base-href /ambient_app/ --no-web-resources-cdn --web-content-hash
+dart run tool/stamp_sw.dart build/web
 
 echo "==> All presubmits passed!"

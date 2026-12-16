@@ -39,5 +39,7 @@ jobs:
       - name: Run unit and widget tests
         run: flutter test --coverage
 
-      - name: Verify production Web build
-        run: flutter build web --release --base-href /ambient_app/
+      - name: Verify self-hosted offline Web build
+        run: |
+          flutter build web --release --base-href /ambient_app/ --no-web-resources-cdn --web-content-hash
+          dart run tool/stamp_sw.dart build/web
